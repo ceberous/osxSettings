@@ -1,0 +1,119 @@
+#!/bin/bash
+# powerpointReopen - save every open PowerPoint presentation, quit PowerPoint,
+# then relaunch it and reopen the same presentations (local and SharePoint/OneDrive).
+#
+# Usage:
+#   powerpointReopen           save, quit, relaunch, reopen everything that was open
+#   powerpointReopen --clear   save, quit, relaunch with no presentations open
+#   powerpointReopen --list    only print what is open; change nothing
+#   powerpointReopen --help
+
+APP="Microsoft PowerPoint"
+MODE="reopen"
+
+usage() { sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; }
+
+case "${1:-}" in
+    "")        MODE="reopen" ;;
+    --clear)   MODE="clear" ;;
+    --list)    MODE="list" ;;
+    -h|--help) usage; exit 0 ;;
+    *)         echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
+esac
+
+is_running() { pgrep -x "$APP" >/dev/null 2>&1; }
+
+if ! is_running; then
+    if [ "$MODE" = "clear" ]; then
+        open -a "$APP"
+        echo "PowerPoint was not running; started it."
+    else
+        echo "PowerPoint is not running; nothing to do."
+    fi
+    exit 0
+fi
+
+# One line per presentation: <folder path or URL><TAB><file name>
+# Untitled, never-saved presentations have an empty folder path.
+list_open() {
+    osascript <<'EOF'
+tell application "Microsoft PowerPoint"
+    if (count presentations) is 0 then return ""
+    set ps to path of every presentation
+    set ns to name of every presentation
+end tell
+set res to ""
+repeat with i from 1 to count of ns
+    set res to res & (item i of ps) & tab & (item i of ns) & linefeed
+end repeat
+return res
+EOF
+}
+
+LIST="$(list_open)" || { echo "Could not read open presentations from PowerPoint." >&2; exit 1; }
+
+# Build the reopen targets (local paths or SharePoint/OneDrive URLs), in window order.
+TARGETS=()
+UNTITLED=()
+while IFS=$'\t' read -r folder name; do
+    [ -z "$name" ] && continue
+    if [ -z "$folder" ]; then
+        UNTITLED+=("$name")
+    elif [[ "$folder" == http* ]]; then
+        enc_name="$(python3 -c 'import sys,urllib.parse;print(urllib.parse.quote(sys.argv[1],safe=""))' "$name")"
+        TARGETS+=("${folder}/${enc_name}")
+    else
+        TARGETS+=("${folder}/${name}")
+    fi
+done <<< "$LIST"
+
+if [ "$MODE" = "list" ]; then
+    echo "Open presentations (${#TARGETS[@]}):"
+    for t in "${TARGETS[@]}"; do echo "  $t"; done
+    for u in "${UNTITLED[@]}"; do echo "  (never saved) $u"; done
+    exit 0
+fi
+
+if [ ${#UNTITLED[@]} -gt 0 ]; then
+    echo "These presentations have never been saved, so they cannot be reopened:" >&2
+    for u in "${UNTITLED[@]}"; do echo "  $u" >&2; done
+    echo "Save or close them first, then run this again. Nothing was changed." >&2
+    exit 1
+fi
+
+echo "Saving ${#TARGETS[@]} presentation(s)..."
+if ! osascript -e "tell application \"$APP\" to repeat with i from 1 to (count presentations)
+    save presentation i
+end repeat" >/dev/null; then
+    echo "Saving failed; PowerPoint was left open and nothing was closed." >&2
+    exit 1
+fi
+
+echo "Quitting PowerPoint..."
+osascript -e "tell application \"$APP\" to quit saving no" >/dev/null 2>&1
+for _ in $(seq 1 60); do is_running || break; sleep 0.5; done
+if is_running; then
+    echo "PowerPoint did not quit within 30 seconds; stopping here." >&2
+    exit 1
+fi
+
+echo "Starting PowerPoint..."
+open -a "$APP"
+for _ in $(seq 1 60); do
+    osascript -e "tell application \"$APP\" to count presentations" >/dev/null 2>&1 && break
+    sleep 0.5
+done
+sleep 2  # let any windows macOS restores on its own finish opening
+
+if [ "$MODE" = "clear" ]; then
+    osascript -e "tell application \"$APP\" to close every presentation saving no" >/dev/null 2>&1
+    echo "PowerPoint restarted with nothing open."
+    exit 0
+fi
+
+for t in "${TARGETS[@]}"; do
+    echo "Reopening: $t"
+    open -a "$APP" "$t"
+    sleep 2
+done
+echo "Done."
